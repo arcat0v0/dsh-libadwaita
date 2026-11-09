@@ -60,9 +60,6 @@ impl Composer {
             .build();
         let text_view = gtk4::TextView::builder()
             .wrap_mode(gtk4::WrapMode::WordChar)
-            .left_margin(14)
-            .right_margin(8)
-            .top_margin(4)
             .accepts_tab(false)
             .css_classes(["dsh-composer-entry"])
             .build();
