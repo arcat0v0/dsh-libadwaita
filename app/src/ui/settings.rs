@@ -6,6 +6,7 @@ use crate::ui::controller::{tokio_runtime, SessionController};
 use adw::prelude::*;
 use gtk4::prelude::*;
 use libadwaita as adw;
+use relm4::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,29 +16,194 @@ use tokio::sync::{mpsc::unbounded_channel, RwLock};
 const DSH_VERSION_FALLBACK: &str = "Not connected";
 const PROTOCOL_VERSION_FALLBACK: &str = "1";
 
-#[derive(Clone)]
 pub struct SettingsDialogHandle {
-    refresh: Rc<dyn Fn()>,
-    refresh_catalog: Rc<dyn Fn()>,
-    version_info: Rc<dyn Fn(Option<&crate::protocol::InitializeResult>)>,
-    apply_revision: Rc<dyn Fn(&str, u64)>,
+    component: Controller<SettingsDialog>,
+    revisions: Rc<RefCell<SettingsRevisionCache>>,
 }
 
 impl SettingsDialogHandle {
     pub fn refresh(&self) {
-        (self.refresh)();
+        self.component.emit(SettingsInput::Refresh);
     }
 
     pub fn apply_revision(&self, namespace: &str, revision: u64) {
-        (self.apply_revision)(namespace, revision);
+        self.revisions.borrow_mut().apply_updated(namespace, revision);
     }
 
     pub fn refresh_model_catalog(&self) {
-        (self.refresh_catalog)();
+        self.component.emit(SettingsInput::RefreshCatalog);
     }
 
-    pub fn refresh_version_info(&self, init: Option<&crate::protocol::InitializeResult>) {
-        (self.version_info)(init);
+    pub fn refresh_version_info(&self, init: Option<&InitializeResult>) {
+        self.component.emit(SettingsInput::VersionInfo(init.cloned()));
+    }
+
+    pub(crate) fn dialog(&self) -> &adw::PreferencesDialog {
+        self.component.widget()
+    }
+}
+
+#[derive(Debug)]
+enum SettingsInput {
+    Refresh,
+    RefreshCatalog,
+    VersionInfo(Option<InitializeResult>),
+}
+
+struct SettingsDialog {
+    refresh: Rc<dyn Fn()>,
+    refresh_catalog: Rc<dyn Fn()>,
+}
+
+struct SettingsInit {
+    controller: Option<Rc<SessionController>>,
+    store: Option<CredentialStore>,
+    revisions: Rc<RefCell<SettingsRevisionCache>>,
+}
+
+#[relm4::component]
+impl Component for SettingsDialog {
+    type Init = SettingsInit;
+    type Input = SettingsInput;
+    type Output = ();
+    type CommandOutput = ();
+
+    view! {
+        adw::PreferencesDialog {
+            set_title: "Settings",
+            #[name = "host_page"]
+            add = &adw::PreferencesPage {
+                set_title: "Host Settings",
+                set_icon_name: Some("preferences-system-symbolic"),
+            },
+            add = &adw::PreferencesPage {
+                set_title: "General",
+                set_icon_name: Some("preferences-other-symbolic"),
+                add = &adw::PreferencesGroup {
+                    set_title: "Appearance",
+                    set_description: Some("Theme, language, font size, and desktop notifications"),
+                    #[name = "locale_row"]
+                    add = &adw::ComboRow {
+                        set_title: "Language",
+                    },
+                    #[name = "locale_status"]
+                    add = &gtk4::Label {
+                        set_label: "Language preference is stored locally; some surfaces apply it after a restart.",
+                        set_wrap: true,
+                        set_xalign: 0.0,
+                        set_css_classes: &["dim-label", "caption"],
+                    },
+                    #[name = "theme_row"]
+                    add = &adw::ComboRow {
+                        set_title: "Color Scheme",
+                    },
+                    #[name = "font_row"]
+                    add = &adw::SpinRow {
+                        set_title: "Font Size",
+                        set_subtitle: "Applied to the current process",
+                        set_digits: 0,
+                    },
+                    #[name = "dev_tools_row"]
+                    add = &adw::SwitchRow {
+                        set_title: "Developer Tools",
+                        set_subtitle: "Show trajectory view and execution traces",
+                    },
+                    #[name = "notifications_row"]
+                    add = &adw::SwitchRow {
+                        set_title: "Desktop Notifications",
+                        set_subtitle: "Notify when a background turn completes",
+                    },
+                    #[name = "theme_status"]
+                    add = &gtk4::Label {
+                        set_label: "Theme and font preferences are stored locally.",
+                        set_wrap: true,
+                        set_xalign: 0.0,
+                        set_css_classes: &["dim-label", "caption"],
+                    },
+                },
+                add = &adw::PreferencesGroup {
+                    set_title: "System &amp; Version",
+                    set_description: Some("Bridge protocol and dsh runtime status"),
+                    #[name = "dsh_version"]
+                    add = &adw::ActionRow {
+                        set_title: "dsh Version",
+                        set_subtitle: DSH_VERSION_FALLBACK,
+                    },
+                    #[name = "protocol_version"]
+                    add = &adw::ActionRow {
+                        set_title: "Protocol Version",
+                        set_subtitle: PROTOCOL_VERSION_FALLBACK,
+                    },
+                    add = &gtk4::Expander {
+                        set_label: Some("Recent diagnostics"),
+                        #[name = "diagnostics_list"]
+                        #[wrap(Some)]
+                        set_child = &gtk4::Box {
+                            set_orientation: gtk4::Orientation::Vertical,
+                            set_spacing: 2,
+                        },
+                    },
+                },
+            },
+            #[name = "models_page"]
+            add = &adw::PreferencesPage {
+                set_title: "Models",
+                set_icon_name: Some("network-server-symbolic"),
+            },
+            #[name = "account_page"]
+            add = &adw::PreferencesPage {
+                set_title: "Account",
+                set_icon_name: Some("avatar-default-symbolic"),
+            },
+            add = &adw::PreferencesPage {
+                set_title: "Shell",
+                set_icon_name: Some("utilities-terminal-symbolic"),
+                add = &adw::PreferencesGroup {
+                    set_title: "Terminal Execution",
+                    set_description: Some("Sandbox policy and terminal execution parameters"),
+                    add = &adw::ActionRow {
+                        set_title: "Command Timeout",
+                        set_subtitle: "300 seconds",
+                    },
+                },
+            },
+            #[name = "bridge_page"]
+            add = &adw::PreferencesPage {
+                set_title: "Bridge",
+                set_icon_name: Some("network-workgroup-symbolic"),
+            },
+        }
+    }
+
+    fn init(
+        init: Self::Init,
+        root: Self::Root,
+        sender: ComponentSender<Self>,
+    ) -> ComponentParts<Self> {
+        let widgets = view_output!();
+        let model = bind_preferences(&root, &widgets, init, sender);
+        ComponentParts { model, widgets }
+    }
+
+    fn update_with_view(
+        &mut self,
+        widgets: &mut Self::Widgets,
+        message: Self::Input,
+        _sender: ComponentSender<Self>,
+        _root: &Self::Root,
+    ) {
+        match message {
+            SettingsInput::Refresh => (self.refresh)(),
+            SettingsInput::RefreshCatalog => (self.refresh_catalog)(),
+            SettingsInput::VersionInfo(Some(init)) => {
+                widgets.dsh_version.set_subtitle(&init.dsh_version);
+                widgets.protocol_version.set_subtitle(&init.protocol_version.to_string());
+            }
+            SettingsInput::VersionInfo(None) => {
+                widgets.dsh_version.set_subtitle(DSH_VERSION_FALLBACK);
+                widgets.protocol_version.set_subtitle(PROTOCOL_VERSION_FALLBACK);
+            }
+        }
     }
 }
 
@@ -232,27 +398,31 @@ fn persist_setting(
     });
 }
 
-pub fn build_preferences_dialog(
-    controller: Option<Rc<SessionController>>,
-    store: Option<CredentialStore>,
-) -> (adw::PreferencesDialog, SettingsDialogHandle) {
-    let dialog = adw::PreferencesDialog::builder().title("Settings").build();
-
-    let general_page = adw::PreferencesPage::builder()
-        .title("General")
-        .icon_name("preferences-other-symbolic")
-        .build();
-
+fn bind_preferences(
+    dialog: &adw::PreferencesDialog,
+    widgets: &SettingsDialogWidgets,
+    SettingsInit { controller, store, revisions }: SettingsInit,
+    sender: ComponentSender<SettingsDialog>,
+) -> SettingsDialog {
+    let SettingsDialogWidgets {
+        account_page,
+        bridge_page,
+        dev_tools_row,
+        diagnostics_list,
+        font_row,
+        host_page,
+        locale_row,
+        locale_status,
+        models_page,
+        notifications_row,
+        theme_row,
+        theme_status,
+        ..
+    } = widgets;
     let prefs = controller
         .as_ref()
         .map(|ctrl| ctrl.prefs_snapshot())
         .unwrap_or_default();
-    let revisions: Rc<RefCell<SettingsRevisionCache>> =
-        Rc::new(RefCell::new(SettingsRevisionCache::new()));
-    let appearance_group = adw::PreferencesGroup::builder()
-        .title("Appearance")
-        .description("Theme, language, font size, and desktop notifications")
-        .build();
 
     let locale_model = gtk4::StringList::new(&[
         "System",
@@ -276,21 +446,11 @@ pub fn build_preferences_dialog(
         Some("ru") => 8,
         _ => 0,
     };
-    let locale_row = adw::ComboRow::builder()
-        .title("Language")
-        .model(&locale_model)
-        .selected(locale_selected)
-        .sensitive(true)
-        .build();
+    locale_row.set_model(Some(&locale_model));
+    locale_row.set_selected(locale_selected);
     let locale_config: Rc<RefCell<Option<(String, String, u64)>>> =
         Rc::new(RefCell::new(None));
     let locale_config_for_change = locale_config.clone();
-    let locale_status = gtk4::Label::builder()
-        .label("Language preference is stored locally; some surfaces apply it after a restart.")
-        .wrap(true)
-        .xalign(0.0)
-        .css_classes(["dim-label", "caption"])
-        .build();
     let locale_status_for_change = locale_status.clone();
     let locale_controller = controller.clone();
     let revisions_locale = revisions.clone();
@@ -324,21 +484,10 @@ pub fn build_preferences_dialog(
             );
         }
     });
-    appearance_group.add(&locale_row);
-    appearance_group.add(&locale_status);
 
     let theme_model = gtk4::StringList::new(&["System", "Light", "Dark"]);
-    let theme_row = adw::ComboRow::builder()
-        .title("Color Scheme")
-        .model(&theme_model)
-        .selected(0)
-        .build();
-    let theme_status = gtk4::Label::builder()
-        .label("Theme and font preferences are stored locally.")
-        .wrap(true)
-        .xalign(0.0)
-        .css_classes(["dim-label", "caption"])
-        .build();
+    theme_row.set_model(Some(&theme_model));
+    theme_row.set_selected(0);
     let theme_config: Rc<RefCell<Option<(String, String, u64)>>> =
         Rc::new(RefCell::new(None));
     let theme_config_for_change = theme_config.clone();
@@ -366,7 +515,6 @@ pub fn build_preferences_dialog(
             }
         }
     });
-    appearance_group.add(&theme_row);
 
     let font_adjustment = gtk4::Adjustment::new(
         prefs.font_size.unwrap_or(100) as f64,
@@ -376,54 +524,30 @@ pub fn build_preferences_dialog(
         10.0,
         0.0,
     );
-    let font_row = adw::SpinRow::builder()
-        .title("Font Size")
-        .subtitle("Applied to the current process")
-        .adjustment(&font_adjustment)
-        .digits(0)
-        .build();
+    font_row.set_adjustment(Some(&font_adjustment));
     let ctrl_font = controller.clone();
     font_row.connect_changed(move |row| {
         if let Some(ctrl) = &ctrl_font {
             ctrl.set_font_size(row.value() as u32);
         }
     });
-    appearance_group.add(&font_row);
 
-    let dev_tools_row = adw::SwitchRow::builder()
-        .title("Developer Tools")
-        .subtitle("Show trajectory view and execution traces")
-        .active(prefs.developer_tools)
-        .build();
+    dev_tools_row.set_active(prefs.developer_tools);
     let ctrl_dev = controller.clone();
     dev_tools_row.connect_active_notify(move |row| {
         if let Some(ctrl) = &ctrl_dev {
             ctrl.set_developer_tools(row.is_active());
         }
     });
-    appearance_group.add(&dev_tools_row);
 
-    let notifications_row = adw::SwitchRow::builder()
-        .title("Desktop Notifications")
-        .subtitle("Notify when a background turn completes")
-        .active(prefs.notifications_enabled)
-        .build();
+    notifications_row.set_active(prefs.notifications_enabled);
     let ctrl_notifications = controller.clone();
     notifications_row.connect_active_notify(move |row| {
         if let Some(ctrl) = &ctrl_notifications {
             ctrl.set_notifications_enabled(row.is_active());
         }
     });
-    appearance_group.add(&notifications_row);
 
-    appearance_group.add(&theme_status);
-
-    general_page.add(&appearance_group);
-
-    let host_page = adw::PreferencesPage::builder()
-        .title("Host Settings")
-        .icon_name("preferences-system-symbolic")
-        .build();
     let host_status = gtk4::Label::builder()
         .label("Loading Host settings…")
         .wrap(true)
@@ -708,37 +832,6 @@ pub fn build_preferences_dialog(
             }
         });
     }
-    dialog.add(&host_page);
-
-
-
-    let general_group = adw::PreferencesGroup::builder()
-        .title("System &amp; Version")
-        .description("Bridge protocol and dsh runtime status")
-        .build();
-
-    let dsh_version_row = adw::ActionRow::builder()
-        .title("dsh Version")
-        .subtitle(DSH_VERSION_FALLBACK)
-        .build();
-    general_group.add(&dsh_version_row);
-
-    let protocol_version_row = adw::ActionRow::builder()
-        .title("Protocol Version")
-        .subtitle(PROTOCOL_VERSION_FALLBACK)
-        .build();
-    general_group.add(&protocol_version_row);
-
-    let diagnostics_list = gtk4::Box::builder()
-        .orientation(gtk4::Orientation::Vertical)
-        .spacing(2)
-        .build();
-    let diagnostics_expander = gtk4::Expander::builder()
-        .label("Recent diagnostics")
-        .child(&diagnostics_list)
-        .build();
-    general_group.add(&diagnostics_expander);
-
     let diagnostics_conn = controller.as_ref().map(|ctrl| ctrl.connection_handle());
     let load_diagnostics: Rc<dyn Fn()> = {
         let conn = diagnostics_conn.clone();
@@ -779,29 +872,6 @@ pub fn build_preferences_dialog(
             });
         })
     };
-
-    let version_rows: Rc<dyn Fn(Option<&crate::protocol::InitializeResult>)> = {
-        let dsh_version_row = dsh_version_row.clone();
-        let protocol_version_row = protocol_version_row.clone();
-        Rc::new(move |init| match init {
-            Some(init) => {
-                dsh_version_row.set_subtitle(&init.dsh_version);
-                protocol_version_row.set_subtitle(&init.protocol_version.to_string());
-            }
-            None => {
-                dsh_version_row.set_subtitle(DSH_VERSION_FALLBACK);
-                protocol_version_row.set_subtitle(PROTOCOL_VERSION_FALLBACK);
-            }
-        })
-    };
-
-    general_page.add(&general_group);
-    dialog.add(&general_page);
-
-    let models_page = adw::PreferencesPage::builder()
-        .title("Models")
-        .icon_name("network-server-symbolic")
-        .build();
 
     let cred_store = store.unwrap_or_default();
     let current_key_opt = cred_store.get_key(DEFAULT_PROVIDER);
@@ -1191,8 +1261,10 @@ pub fn build_preferences_dialog(
             });
         })
     };
-    let load_for_button = load_catalog.clone();
-    catalog_refresh.connect_clicked(move |_| load_for_button());
+    let catalog_sender = sender.input_sender().clone();
+    catalog_refresh.connect_clicked(move |_| {
+        let _ = catalog_sender.send(SettingsInput::RefreshCatalog);
+    });
     load_catalog();
 
 
@@ -1253,13 +1325,6 @@ pub fn build_preferences_dialog(
             }
         });
     }
-
-    dialog.add(&models_page);
-
-    let account_page = adw::PreferencesPage::builder()
-        .title("Account")
-        .icon_name("avatar-default-symbolic")
-        .build();
 
     let account_group = adw::PreferencesGroup::builder()
         .title("Account Status")
@@ -1453,33 +1518,6 @@ pub fn build_preferences_dialog(
     load_account();
 
     account_page.add(&account_group);
-    dialog.add(&account_page);
-
-    let shell_page = adw::PreferencesPage::builder()
-        .title("Shell")
-        .icon_name("utilities-terminal-symbolic")
-        .build();
-
-    let shell_group = adw::PreferencesGroup::builder()
-        .title("Terminal Execution")
-        .description("Sandbox policy and terminal execution parameters")
-        .build();
-
-    let timeout_row = adw::ActionRow::builder()
-        .title("Command Timeout")
-        .subtitle("300 seconds")
-        .build();
-    shell_group.add(&timeout_row);
-
-    shell_page.add(&shell_group);
-    dialog.add(&shell_page);
-
-
-    let bridge_page = adw::PreferencesPage::builder()
-        .title("Bridge")
-        .icon_name("network-workgroup-symbolic")
-        .build();
-
     let editor_group = adw::PreferencesGroup::builder()
         .title("Settings Editor")
         .description("Editable namespace values with expectedRevision CAS")
@@ -1689,7 +1727,6 @@ pub fn build_preferences_dialog(
         .build();
     refresh_row.add_suffix(&refresh_button);
     settings_group.add(&refresh_row);
-    dialog.add(&bridge_page);
 
     let refresh_controller = controller.clone();
     let diagnostics_loader = load_diagnostics.clone();
@@ -1821,32 +1858,30 @@ pub fn build_preferences_dialog(
         });
     });
 
-    let refresh_for_button = refresh.clone();
-    refresh_button.connect_clicked(move |_| refresh_for_button());
+    let refresh_sender = sender.input_sender().clone();
+    refresh_button.connect_clicked(move |_| {
+        let _ = refresh_sender.send(SettingsInput::Refresh);
+    });
     refresh();
 
-    let revisions_for_handle = revisions.clone();
-    (
-        dialog,
-        SettingsDialogHandle {
-            refresh,
-            refresh_catalog: load_catalog.clone(),
-            version_info: version_rows,
-            apply_revision: Rc::new(move |namespace, revision| {
-                revisions_for_handle
-                    .borrow_mut()
-                    .apply_updated(namespace, revision);
-            }),
-        },
-    )
+    SettingsDialog {
+        refresh,
+        refresh_catalog: load_catalog,
+    }
 }
 
-pub fn show_settings_dialog(
-    parent: &impl IsA<gtk4::Widget>,
+pub fn build_preferences_dialog(
     controller: Option<Rc<SessionController>>,
     store: Option<CredentialStore>,
-) -> SettingsDialogHandle {
-    let (dialog, handle) = build_preferences_dialog(controller, store);
-    dialog.present(Some(parent));
-    handle
+) -> (adw::PreferencesDialog, SettingsDialogHandle) {
+    let revisions = Rc::new(RefCell::new(SettingsRevisionCache::new()));
+    let component = SettingsDialog::builder()
+        .launch(SettingsInit {
+            controller,
+            store,
+            revisions: revisions.clone(),
+        })
+        .detach();
+    let handle = SettingsDialogHandle { component, revisions };
+    (handle.dialog().clone(), handle)
 }

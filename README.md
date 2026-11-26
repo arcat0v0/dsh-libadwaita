@@ -17,7 +17,7 @@
 
 ## 构建决策
 
-- Rust 应用使用纯 cargo，不引入 Meson；UI 控件暂由 Rust 代码构建，不使用 Blueprint。
+- Rust 应用使用 Cargo。主窗口和设置对话框由 Relm4 管理，使用原生 GTK4/libadwaita 控件。
 - bridge 使用 TypeScript 与 `tsc` 构建，包管理器为 pnpm。
 
 ## 前置条件

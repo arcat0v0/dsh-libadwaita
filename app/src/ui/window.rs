@@ -20,7 +20,6 @@ pub struct MainWindow {
     sidebar: Rc<Sidebar>,
     conversation_view: Rc<ConversationView>,
     right_dock: Rc<RightDock>,
-    controller: RefCell<Option<Rc<SessionController>>>,
     startup_banner: adw::Banner,
     content_stack: gtk4::Stack,
     startup_page: adw::StatusPage,
@@ -173,7 +172,7 @@ impl SidebarChrome {
 }
 
 impl MainWindow {
-    pub fn new(app: &adw::Application) -> Self {
+    pub fn new(window: adw::ApplicationWindow) -> Self {
         let panel_state = PanelState::new();
         let sidebar = Sidebar::new(panel_state.clone());
         let conversation_view = Rc::new(ConversationView::new());
@@ -307,14 +306,7 @@ impl MainWindow {
         let toast_overlay = adw::ToastOverlay::new();
         toast_overlay.set_child(Some(&toolbar_view));
 
-        let window = adw::ApplicationWindow::builder()
-            .application(app)
-            .title("dsh")
-            .content(&toast_overlay)
-            .default_width(1280)
-            .default_height(820)
-            .css_classes(["dsh-window"])
-            .build();
+        window.set_content(Some(&toast_overlay));
 
         let chrome = Rc::new(SidebarChrome {
             window: window.clone(),
@@ -448,7 +440,6 @@ impl MainWindow {
             sidebar,
             conversation_view,
             right_dock,
-            controller: RefCell::new(None),
             startup_banner,
             content_stack,
             startup_page,
@@ -458,10 +449,6 @@ impl MainWindow {
             paned,
             on_sidebar_width,
         }
-    }
-
-    pub fn controller(&self) -> Option<Rc<SessionController>> {
-        self.controller.borrow().clone()
     }
 
     pub fn set_controller(&self, controller: Rc<SessionController>) {
@@ -901,7 +888,6 @@ impl MainWindow {
                 );
             }
         });
-        *self.controller.borrow_mut() = Some(controller);
     }
 
     pub fn window(&self) -> &adw::ApplicationWindow {

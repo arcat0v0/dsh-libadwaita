@@ -26,7 +26,7 @@ use crate::ui::schedules::model::{
 };
 use crate::ui::schedules::ui_locale;
 use crate::ui::session_dialogs::{show_fork_dialog, show_rename_dialog};
-use crate::ui::settings::{SettingsDialogHandle, show_settings_dialog};
+use crate::ui::settings::{SettingsDialogHandle, build_preferences_dialog};
 use crate::ui::sidebar::{PanelState, Sidebar};
 use crate::ui::trigger_popup::{TriggerOption, show_trigger_popup};
 use crate::ui::window::MainWindow;
@@ -946,12 +946,22 @@ impl SessionController {
     }
 
     pub fn open_settings(self: &Rc<Self>) {
-        let handle = show_settings_dialog(
-            &self.window,
+        if let Some(handle) = self.settings_dialog.borrow().as_ref() {
+            handle.dialog().present(Some(&self.window));
+            return;
+        }
+        let (dialog, handle) = build_preferences_dialog(
             Some(self.clone()),
             Some(self.credential_store.clone()),
         );
+        let controller = Rc::downgrade(self);
+        dialog.connect_closed(move |_| {
+            if let Some(controller) = controller.upgrade() {
+                controller.settings_dialog.borrow_mut().take();
+            }
+        });
         *self.settings_dialog.borrow_mut() = Some(handle);
+        dialog.present(Some(&self.window));
     }
 
     pub fn bootstrap_supervisor(&self) {
