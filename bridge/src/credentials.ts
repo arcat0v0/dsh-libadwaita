@@ -10,12 +10,14 @@ import {
   credentialRef,
   type ResolvedCredential,
 } from '@deepseek-ai/dsh-credentials';
+import { AccountGrants, isAccountGrant } from './account-grants.js';
 import type { CredentialStatusItem } from './types.js';
 
 export class BridgeCredentials extends CredentialProvider {
   private readonly store = new Map<string, string>();
   private readonly records = new Map<CredentialKey, CredentialRecord>();
   private readonly baseUrls = new Map<string, string>();
+  private readonly accountGrants = new AccountGrants();
 
   constructor(ctx: Context, ambient: Record<string, string | undefined> = process.env) {
     super(ctx);
@@ -64,31 +66,31 @@ export class BridgeCredentials extends CredentialProvider {
   }
 
   override readRecord(key: CredentialKey): Promise<CredentialRecord | undefined> {
-    return Promise.resolve(this.records.get(key));
+    return isAccountGrant(key)
+      ? this.accountGrants.read(key)
+      : Promise.resolve(this.records.get(key));
   }
 
-  override describeRecord(key: CredentialKey): Promise<CredentialRecordInfo> {
-    const stored = this.records.get(key);
-    return Promise.resolve(
-      stored === undefined
-        ? { configured: false, writable: true }
-        : { configured: true, kind: stored.kind, writable: true },
-    );
+  override async describeRecord(key: CredentialKey): Promise<CredentialRecordInfo> {
+    const stored = await this.readRecord(key);
+    return stored === undefined
+      ? { configured: false, writable: true }
+      : { configured: true, kind: stored.kind, writable: true };
   }
 
   override listRecords(): Promise<readonly CredentialRecordEntry[]> {
-    return Promise.resolve(
-      [...this.records].map(([key, record]) => ({
-        key,
-        kind: record.kind,
-      })),
-    );
+    return Promise.resolve([...this.records].map(([key, record]) => ({ key, kind: record.kind })));
   }
 
   override async modifyRecord(
     key: CredentialKey,
     mutate: (current: CredentialRecord | undefined) => Promise<CredentialRecord | undefined>,
   ): Promise<CredentialRecord | undefined> {
+    if (isAccountGrant(key)) {
+      const result = await this.accountGrants.modify(key, mutate);
+      if (result.changed) this.notifyRecordUpdated(key);
+      return result.record;
+    }
     const current = this.records.get(key);
     const next = await mutate(current);
     if (next === undefined) {
@@ -99,11 +101,12 @@ export class BridgeCredentials extends CredentialProvider {
     return next;
   }
 
-  override deleteRecord(key: CredentialKey): Promise<void> {
-    if (this.records.delete(key)) {
-      this.ctx.emit('credentials/record-updated', key);
+  override async deleteRecord(key: CredentialKey): Promise<void> {
+    if (isAccountGrant(key)) {
+      if (await this.accountGrants.delete(key)) this.notifyRecordUpdated(key);
+      return;
     }
-    return Promise.resolve();
+    if (this.records.delete(key)) this.ctx.emit('credentials/record-updated', key);
   }
 
   async inject(provider: string, key: string, baseURL?: string): Promise<void> {

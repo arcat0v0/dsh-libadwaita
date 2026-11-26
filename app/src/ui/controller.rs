@@ -965,7 +965,6 @@ impl SessionController {
                 existing
             } else {
                 let mut config = SupervisorConfig::default();
-                config.dsh_bin = std::env::var("DSH_BIN").unwrap_or_else(|_| "dsh".to_string());
                 config.profile_config.bridge_bundle_path_or_url = resolve_bridge_bundle_path();
                 Arc::new(HarnessSupervisor::new(config))
             };

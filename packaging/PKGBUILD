@@ -5,7 +5,7 @@ pkgdesc="Linux GTK4/libadwaita native desktop client for DeepSeek Harness (dsh)"
 arch=('x86_64')
 url="https://github.com/deepseek-ai/deepseek-harness"
 license=('MIT')
-depends=('gtk4' 'libadwaita' 'libsecret' 'nodejs>=24.9')
+depends=('gtk4' 'libadwaita' 'libsecret' 'nodejs>=24.9' 'dsh')
 makedepends=('rust' 'cargo' 'pnpm' 'git')
 optdepends=('gtksourceview-5: code syntax highlighting')
 
@@ -53,10 +53,7 @@ package() {
   install -Dm755 "$root_dir/app/target/release/dsh-libadwaita" "$pkgdir/usr/bin/dsh-libadwaita"
 
   install -dm755 "$pkgdir/usr/lib/dsh-libadwaita/bridge"
-  cp -a "$root_dir/bridge/package.json" "$root_dir/bridge/cordis.patch.yml" "$root_dir/bridge/dist" "$pkgdir/usr/lib/dsh-libadwaita/bridge/"
-  if [ -d "$root_dir/bridge/node_modules" ]; then
-    cp -a "$root_dir/bridge/node_modules" "$pkgdir/usr/lib/dsh-libadwaita/bridge/"
-  fi
+  cp -a "$root_dir/bridge/dist/profile/." "$pkgdir/usr/lib/dsh-libadwaita/bridge/"
 
   install -Dm644 "$pkg_dir/io.github.deepseek_ai.DshLibadwaita.desktop" "$pkgdir/usr/share/applications/io.github.deepseek_ai.DshLibadwaita.desktop"
   install -Dm644 "$pkg_dir/io.github.deepseek_ai.DshLibadwaita.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.deepseek_ai.DshLibadwaita.svg"

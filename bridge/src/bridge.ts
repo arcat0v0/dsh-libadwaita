@@ -8,9 +8,11 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 
 import { type Context, Service } from '@deepseek-ai/cordis';
+import { getDshRuntimeVersion } from '@deepseek-ai/dsh-app-boot';
 import type { SessionId } from '@deepseek-ai/dsh-session';
 import { buildForkSeed } from '@deepseek-ai/dsh-session/fork';
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence';
+import { isAccountGrant } from './account-grants.js';
 import type { BridgeCredentials } from './credentials.js';
 import { captureConsoleDiagnostics, DiagnosticsBuffer } from './diagnostics.js';
 import { RegistryProbe } from './registry-probe.js';
@@ -39,7 +41,6 @@ import {
   type CredentialRecordReadParams,
   type CredentialRecordReadResult,
   type CredentialRecordsListResult,
-  DSH_PINNED_VERSION,
   type FileEntry,
   type FilesListParams,
   type FilesListResult,
@@ -345,7 +346,7 @@ export class BridgeService extends Service {
     this.server = new BridgeServer({
       socketPath,
       generationId: this.generationId,
-      dshVersion: DSH_PINNED_VERSION,
+      dshVersion: getDshRuntimeVersion(),
       onMethod: (method, params) => this.dispatchMethod(method, params),
     });
     this.ctx.reflect.provide('sessionController', {
@@ -895,6 +896,10 @@ export class BridgeService extends Service {
         return this.handleCredentialRecordDelete(params as unknown as CredentialRecordDeleteParams);
       case 'libadwaita/account/status':
         return this.handleAccountStatus();
+      case 'libadwaita/account/sign-in':
+        return this.handleAccountSignIn();
+      case 'libadwaita/account/cancel-sign-in':
+        return this.handleAccountCancelSignIn(params.attemptId);
       case 'libadwaita/account/profile':
         return this.handleAccountProfile();
       case 'libadwaita/account/balance':
@@ -3424,6 +3429,12 @@ export class BridgeService extends Service {
   private async handleCredentialRecordRead(
     params: CredentialRecordReadParams,
   ): Promise<CredentialRecordReadResult> {
+    if (isAccountGrant(params.key)) {
+      throw new BridgeError(
+        BRIDGE_ERROR_CODES.CREDENTIAL_REJECTED,
+        'Use account settings to manage account credentials',
+      );
+    }
     const credentials = this.ctx.get('credentials') as unknown as BridgeCredentials | undefined;
     if (!credentials?.readRecord) {
       throw new BridgeError(
@@ -3458,6 +3469,12 @@ export class BridgeService extends Service {
   private async handleCredentialRecordModify(
     params: CredentialRecordModifyParams,
   ): Promise<CredentialRecordMutationResult> {
+    if (isAccountGrant(params.key)) {
+      throw new BridgeError(
+        BRIDGE_ERROR_CODES.CREDENTIAL_REJECTED,
+        'Use account settings to manage account credentials',
+      );
+    }
     const credentials = this.ctx.get('credentials') as unknown as BridgeCredentials | undefined;
     if (!credentials?.modifyRecord) {
       throw new BridgeError(
@@ -3474,6 +3491,12 @@ export class BridgeService extends Service {
   private async handleCredentialRecordDelete(
     params: CredentialRecordDeleteParams,
   ): Promise<CredentialRecordMutationResult> {
+    if (isAccountGrant(params.key)) {
+      throw new BridgeError(
+        BRIDGE_ERROR_CODES.CREDENTIAL_REJECTED,
+        'Use account settings to manage account credentials',
+      );
+    }
     const credentials = this.ctx.get('credentials') as unknown as BridgeCredentials | undefined;
     if (!credentials?.deleteRecord) {
       throw new BridgeError(
@@ -3492,69 +3515,77 @@ export class BridgeService extends Service {
     };
   }
 
-  private accountService():
-    | {
-        getState: () => Promise<AccountStatusResult['state']>;
-        getProfile: (client: object) => Promise<AccountProfileResult['profile']>;
-        getBalance: (client: object) => Promise<AccountBalanceResult['balance']>;
-        signOut: (client: object) => Promise<AccountSignOutResult['state']>;
-      }
-    | undefined {
-    return this.ctx.get('deepseekAccount') as
-      | {
-          getState: () => Promise<AccountStatusResult['state']>;
-          getProfile: (client: object) => Promise<AccountProfileResult['profile']>;
-          getBalance: (client: object) => Promise<AccountBalanceResult['balance']>;
-          signOut: (client: object) => Promise<AccountSignOutResult['state']>;
-        }
-      | undefined;
+  private async accountService() {
+    type AccountState = AccountStatusResult['state'];
+    const account = await this.waitForService<{
+      getState: () => Promise<AccountState>;
+      getProfile: (client: object) => Promise<AccountProfileResult['profile']>;
+      getBalance: (client: object) => Promise<AccountBalanceResult['balance']>;
+      signOut: (client: object) => Promise<AccountState>;
+      startSignIn: (client: object, origin: string, source: 'desktop') => Promise<AccountState>;
+      cancelSignIn: (attemptId: string) => Promise<AccountState>;
+    }>('deepseekAccount', 3000);
+    if (!account) {
+      throw new BridgeError(
+        BRIDGE_ERROR_CODES.ACCOUNT_UNAVAILABLE,
+        'account service is not available',
+      );
+    }
+    return account;
   }
 
-  private accountClient(): object {
-    return { version: '0.1.0', locale: 'en', timezoneOffsetSeconds: 0 };
+  private accountClient() {
+    return {
+      version: '0.1.0',
+      locale: 'en',
+      timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
+    };
   }
 
   private async handleAccountStatus(): Promise<AccountStatusResult> {
-    const account = this.accountService();
-    if (!account) {
-      throw new BridgeError(
-        BRIDGE_ERROR_CODES.ACCOUNT_UNAVAILABLE,
-        'account service is not available',
-      );
-    }
+    const account = await this.accountService();
     return { state: await account.getState() };
   }
 
-  private async handleAccountProfile(): Promise<AccountProfileResult> {
-    const account = this.accountService();
-    if (!account) {
+  private async handleAccountSignIn(): Promise<AccountStatusResult> {
+    const account = await this.accountService();
+    const server = await this.waitForService<{ getOrigin: () => string }>('webServer', 3000);
+    if (!server) {
       throw new BridgeError(
         BRIDGE_ERROR_CODES.ACCOUNT_UNAVAILABLE,
-        'account service is not available',
+        'account callback server is not available',
       );
     }
+    const origin = new URL(server.getOrigin());
+    if (origin.protocol !== 'http:' || origin.hostname !== '127.0.0.1' || !origin.port) {
+      throw new BridgeError(
+        BRIDGE_ERROR_CODES.ACCOUNT_UNAVAILABLE,
+        'account callback requires an IPv4 loopback address',
+      );
+    }
+    return { state: await account.startSignIn(this.accountClient(), origin.origin, 'desktop') };
+  }
+
+  private async handleAccountCancelSignIn(attemptId: unknown): Promise<AccountStatusResult> {
+    if (typeof attemptId !== 'string' || attemptId.length === 0) {
+      throw new BridgeError(-32602, 'attemptId must be a nonempty string');
+    }
+    const account = await this.accountService();
+    return { state: await account.cancelSignIn(attemptId) };
+  }
+
+  private async handleAccountProfile(): Promise<AccountProfileResult> {
+    const account = await this.accountService();
     return { profile: await account.getProfile(this.accountClient()) };
   }
 
   private async handleAccountBalance(): Promise<AccountBalanceResult> {
-    const account = this.accountService();
-    if (!account) {
-      throw new BridgeError(
-        BRIDGE_ERROR_CODES.ACCOUNT_UNAVAILABLE,
-        'account service is not available',
-      );
-    }
+    const account = await this.accountService();
     return { balance: await account.getBalance(this.accountClient()) };
   }
 
   private async handleAccountSignOut(): Promise<AccountSignOutResult> {
-    const account = this.accountService();
-    if (!account) {
-      throw new BridgeError(
-        BRIDGE_ERROR_CODES.ACCOUNT_UNAVAILABLE,
-        'account service is not available',
-      );
-    }
+    const account = await this.accountService();
     return { state: await account.signOut(this.accountClient()) };
   }
 

@@ -1,4 +1,4 @@
-import { type ChildProcess, spawn } from 'node:child_process';
+import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -9,8 +9,9 @@ import { JsonRpcLineTransport } from '@deepseek-ai/dsh-sdk-protocol';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const bridgeRoot = path.resolve(__dirname, '../../../');
-const dshBin = path.join(bridgeRoot, 'node_modules/@deepseek-ai/dsh/lib/bin.js');
+const bridgeBundle = path.resolve(__dirname, '../../profile');
+const selectedDshBin = process.env.DSH_BIN ?? 'dsh';
+export const dshBin = selectedDshBin.includes('/') ? path.resolve(selectedDshBin) : selectedDshBin;
 
 export type MockSseResponder = (
   req: http.IncomingMessage,
@@ -135,7 +136,8 @@ export interface DshTestHarness {
   workspaceDir: string;
   socketPath: string;
   mockServer: MockLlmServer;
-  dshProc: ChildProcess;
+  dshProc: ChildProcessWithoutNullStreams;
+  launchDsh: () => ChildProcessWithoutNullStreams;
   transport: JsonRpcLineTransport;
   socket: net.Socket;
   onNotification: (listener: HarnessNotificationListener) => () => void;
@@ -149,6 +151,8 @@ export interface DshHarnessOptions {
   prepareHome?: (homeDir: string, workspaceDir: string) => void;
   rootDir?: string;
   preserveRoot?: boolean;
+  env?: NodeJS.ProcessEnv;
+  extraCordisPatch?: string;
 }
 
 export async function createDshHarness(
@@ -173,10 +177,9 @@ export async function createDshHarness(
   const mockPort = await mockServer.start();
 
   const profileDir = path.join(homeDir, 'profiles/libadwaita');
-  const nmScopeDir = path.join(profileDir, 'node_modules/@dsh-libadwaita');
-  fs.mkdirSync(nmScopeDir, { recursive: true });
-  const bridgeLink = path.join(nmScopeDir, 'bridge');
-  if (!fs.existsSync(bridgeLink)) fs.symlinkSync(bridgeRoot, bridgeLink);
+  const bridgeDir = path.join(profileDir, 'node_modules/@dsh-libadwaita/bridge');
+  fs.mkdirSync(path.dirname(bridgeDir), { recursive: true });
+  if (!fs.existsSync(bridgeDir)) fs.symlinkSync(bridgeBundle, bridgeDir);
 
   const profilePackageJson = {
     name: 'libadwaita-profile',
@@ -188,8 +191,7 @@ export async function createDshHarness(
       },
     },
     dependencies: {
-      '@deepseek-ai/dsh-base': '0.2.2-rc.1',
-      '@dsh-libadwaita/bridge': `file:${bridgeRoot}`,
+      '@dsh-libadwaita/bridge': `file:${bridgeBundle}`,
     },
   };
 
@@ -211,19 +213,35 @@ export async function createDshHarness(
   config:
     baseURL: http://127.0.0.1:${mockPort}/anthropic
 `;
-  fs.writeFileSync(path.join(profileDir, 'cordis.patch.yml'), cordisPatchYml);
+  fs.writeFileSync(
+    path.join(profileDir, 'cordis.patch.yml'),
+    cordisPatchYml + (options.extraCordisPatch ?? ''),
+  );
 
   const stdoutChunks: Buffer[] = [];
   let stderrText = '';
 
-  const dshProc = spawn(process.execPath, [dshBin, '--profile', 'libadwaita'], {
-    env: {
-      ...process.env,
-      DSH_HOME: homeDir,
-      XDG_RUNTIME_DIR: runtimeDir,
-      DSH_LIBADWAITA_SOCKET: socketPath,
-    },
-    stdio: ['pipe', 'pipe', 'pipe'],
+  const launchDsh = () =>
+    spawn(dshBin, ['--profile', 'libadwaita'], {
+      cwd: workspaceDir,
+      env: {
+        PATH: process.env.PATH,
+        SHELL: process.env.SHELL,
+        ...options.env,
+        HOME: homeDir,
+        XDG_CONFIG_HOME: path.join(tmpRoot, 'config'),
+        XDG_DATA_HOME: path.join(tmpRoot, 'data'),
+        XDG_RUNTIME_DIR: runtimeDir,
+        DSH_HOME: homeDir,
+        DSH_LIBADWAITA_SOCKET: socketPath,
+        DSH_TELEMETRY_DISABLED: '1',
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+  const dshProc = launchDsh();
+  let spawnError: Error | undefined;
+  dshProc.once('error', (error) => {
+    spawnError = error;
   });
 
   dshProc.stdout.on('data', (chunk) => {
@@ -236,7 +254,7 @@ export async function createDshHarness(
 
   const deadline = Date.now() + 15_000;
   let socketReady = false;
-  while (Date.now() < deadline) {
+  while (Date.now() < deadline && !spawnError && dshProc.exitCode === null) {
     if (fs.existsSync(socketPath)) {
       socketReady = true;
       break;
@@ -248,7 +266,7 @@ export async function createDshHarness(
     dshProc.kill('SIGKILL');
     await mockServer.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
-    throw new Error(`dsh socket not ready within timeout. Stderr: ${stderrText}`);
+    throw new Error(`dsh socket not ready. Stderr: ${stderrText}`, { cause: spawnError });
   }
 
   let socket: net.Socket | undefined;
@@ -322,6 +340,7 @@ export async function createDshHarness(
     socketPath,
     mockServer,
     dshProc,
+    launchDsh,
     transport,
     socket,
     onNotification: (listener) => {

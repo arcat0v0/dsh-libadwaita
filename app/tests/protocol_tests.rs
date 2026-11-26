@@ -5,6 +5,27 @@ use dsh_libadwaita::schedule_model::{
 };
 
 #[test]
+fn account_login_decodes_browser_and_persisted_states() {
+    let waiting: AccountStatusResult = serde_json::from_value(serde_json::json!({
+        "state": {"status": "signed-out", "attempt": {
+            "id": "attempt-1", "phase": "waiting-browser", "authorizeUrl": "https://example.test/dsh/authorize"
+        }}
+    })).unwrap();
+    assert_eq!(waiting.state.status, AccountStatus::SignedOut);
+    let attempt = waiting.state.attempt.unwrap();
+    assert_eq!(attempt.phase, AccountSignInPhase::WaitingBrowser);
+    assert_eq!(attempt.authorize_url.as_deref(), Some("https://example.test/dsh/authorize"));
+    assert_eq!(serde_json::to_value(AccountCancelSignInParams { attempt_id: attempt.id }).unwrap(),
+        serde_json::json!({"attemptId": "attempt-1"}));
+
+    let restored: AccountStatusResult = serde_json::from_value(serde_json::json!({
+        "state": {"status": "credential-stored", "attempt": null}
+    })).unwrap();
+    assert_eq!(restored.state.status, AccountStatus::CredentialStored);
+    assert!(restored.state.attempt.is_none());
+}
+
+#[test]
 fn test_jsonrpc_request_roundtrip() {
     let req = JsonRpcRequest {
         jsonrpc: JSONRPC_VERSION.to_string(),

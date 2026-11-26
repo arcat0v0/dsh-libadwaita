@@ -22,6 +22,7 @@ fn test_profile_generation_package_json_and_cordis_patch() {
         "file:///usr/lib/dsh/bridge"
     );
     assert_eq!(parsed["managedProfile"]["schemaVersion"], 1);
+    assert!(parsed["dependencies"].get("@deepseek-ai/dsh-base").is_none());
 
     let patch_yml = generate_cordis_patch_yml(&cfg);
     assert!(patch_yml.contains("- id: hmr"));
@@ -57,6 +58,22 @@ fn test_profile_ensure_and_version_upgrade() {
 
     let content_v1 = std::fs::read_to_string(&pkg_path).unwrap();
     assert!(content_v1.contains("bridge-v1"));
+    let mut profile: serde_json::Value = serde_json::from_str(&content_v1).unwrap();
+    profile["dependencies"]["@deepseek-ai/dsh-base"] = serde_json::json!("0.2.2-rc.1");
+    std::fs::remove_file(&symlink_path).unwrap();
+    std::fs::create_dir(&symlink_path).unwrap();
+    std::fs::write(
+        symlink_path.join("package.json"),
+        r#"{"name":"@dsh-libadwaita/bridge","engines":{"dsh":"0.2.2-rc.1"}}"#,
+    ).unwrap();
+    let user_patch = "- id: custom-plugin\n  disabled: true\n";
+    std::fs::write(&patch_path, user_patch).unwrap();
+    profile["dependencies"]["@other/plugin"] = serde_json::json!("1.0.0");
+    profile["dsh"]["profile"]["bundles"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!("@other/plugin"));
+    std::fs::write(&pkg_path, serde_json::to_string_pretty(&profile).unwrap()).unwrap();
     let cfg_v2 = ProfileTemplateConfig {
         profile_name: "libadwaita".to_string(),
         bridge_bundle_path_or_url: "file:///opt/bridge-v2".to_string(),
@@ -68,6 +85,13 @@ fn test_profile_ensure_and_version_upgrade() {
     let content_v2 = std::fs::read_to_string(&pkg_path).unwrap();
     assert!(content_v2.contains("bridge-v2"));
     assert!(content_v2.contains("\"schemaVersion\": 2"));
+    let updated: serde_json::Value = serde_json::from_str(&content_v2).unwrap();
+    assert_eq!(updated["dependencies"]["@other/plugin"], "1.0.0");
+    assert_eq!(updated["dsh"]["profile"]["bundles"][2], "@other/plugin");
+    assert!(updated["dependencies"].get("@deepseek-ai/dsh-base").is_none());
+    assert_eq!(std::fs::read_to_string(&patch_path).unwrap(), user_patch);
+    assert_eq!(std::fs::read_link(&symlink_path).unwrap(), std::path::Path::new("/opt/bridge-v2"));
+    assert!(temp_dir.join("profiles/libadwaita/pnpm-workspace.yaml").exists());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

@@ -5,28 +5,38 @@ use std::time::Duration;
 
 #[test]
 fn resolve_dsh_bin_prefers_env_override() {
-    assert_eq!(
-        resolve_dsh_bin(Some("/opt/dsh".to_string()), true, true),
-        "/opt/dsh"
-    );
+    assert_eq!(resolve_dsh_bin(Some("/opt/dsh".to_string())), "/opt/dsh");
 }
 
 #[test]
-fn resolve_dsh_bin_prefers_path_over_system_bundle() {
-    assert_eq!(resolve_dsh_bin(None, true, true), "dsh");
+fn resolve_dsh_bin_uses_system_path() {
+    assert_eq!(resolve_dsh_bin(None), "dsh");
 }
 
-#[test]
-fn resolve_dsh_bin_uses_system_bundle_when_path_missing() {
-    assert_eq!(
-        resolve_dsh_bin(None, false, true),
-        "/usr/lib/dsh-libadwaita/bridge/node_modules/.bin/dsh"
-    );
-}
+#[tokio::test]
+async fn rejects_an_incompatible_system_dsh_before_creating_a_profile() {
+    let temp = tempfile::tempdir().unwrap();
+    let bridge = temp.path().join("bridge");
+    std::fs::create_dir(&bridge).unwrap();
+    std::fs::write(bridge.join("package.json"), r#"{"engines":{"dsh":"0.2.2-rc.5"}}"#).unwrap();
+    let cli = temp.path().join("dsh.js");
+    std::fs::write(&cli, "console.log('0.2.2-rc.1');").unwrap();
+    let dsh_home = temp.path().join("isolated-home");
+    let supervisor = HarnessSupervisor::new(SupervisorConfig {
+        dsh_home: dsh_home.clone(),
+        dsh_bin: cli.display().to_string(),
+        profile_config: ProfileTemplateConfig {
+            bridge_bundle_path_or_url: bridge.display().to_string(),
+            ..ProfileTemplateConfig::default()
+        },
+        ..SupervisorConfig::default()
+    });
 
-#[test]
-fn resolve_dsh_bin_falls_back_when_nothing_available() {
-    assert_eq!(resolve_dsh_bin(None, false, false), "dsh");
+    let error = supervisor.start().await.unwrap_err().to_string();
+    assert!(error.contains("0.2.2-rc.1"), "{error}");
+    assert!(error.contains("0.2.2-rc.5"), "{error}");
+    assert!(!dsh_home.exists());
+    assert_eq!(supervisor.state().await, SupervisorState::Failed);
 }
 
 struct MockLlmServer {
@@ -99,9 +109,9 @@ async fn test_real_dsh_lifecycle_and_session_create() {
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let repo_root = manifest_dir.parent().unwrap();
-    let bridge_dir = repo_root.join("bridge");
-    let dsh_bin = bridge_dir.join("node_modules/@deepseek-ai/dsh/lib/bin.js");
-    assert!(dsh_bin.exists());
+    let bridge_dir = repo_root.join("bridge/dist/profile");
+    assert!(bridge_dir.join("package.json").exists(), "Run pnpm -C bridge build first");
+    assert!(!bridge_dir.join("node_modules").exists());
 
     let temp = tempfile::tempdir().unwrap();
     let dsh_home = temp.path().join("dsh-home");
@@ -119,7 +129,7 @@ async fn test_real_dsh_lifecycle_and_session_create() {
     let config = SupervisorConfig {
         dsh_home: dsh_home.clone(),
         runtime_dir: runtime_dir.clone(),
-        dsh_bin: dsh_bin.display().to_string(),
+        dsh_bin: resolve_dsh_bin(std::env::var("DSH_BIN").ok()),
         client_version: "0.1.0".to_string(),
         profile_config,
         handshake_timeout: Duration::from_secs(20),
@@ -130,6 +140,8 @@ async fn test_real_dsh_lifecycle_and_session_create() {
 
     let init_result = supervisor.start().await.unwrap();
     assert_eq!(init_result.protocol_version, 1);
+    let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(bridge_dir.join("package.json")).unwrap()).unwrap();
+    assert_eq!(init_result.dsh_version, manifest["engines"]["dsh"].as_str().unwrap());
     assert_eq!(init_result.profile_name, "libadwaita");
     assert_eq!(init_result.server_info.name, "dsh-libadwaita-bridge");
     assert!(!init_result.generation_id.is_empty());

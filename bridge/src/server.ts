@@ -8,7 +8,6 @@ import {
   type ApprovalRequestResult,
   BRIDGE_ERROR_CODES,
   BridgeError,
-  DSH_PINNED_VERSION,
   type InitializeParams,
   type InitializeResult,
   PROTOCOL_VERSION,
@@ -19,7 +18,7 @@ import {
 export interface BridgeServerOptions {
   socketPath: string;
   generationId: string;
-  dshVersion?: string;
+  dshVersion: string;
   onMethod?: (method: string, params: Record<string, unknown>) => Promise<unknown>;
 }
 
@@ -40,7 +39,7 @@ export class BridgeServer {
   constructor(options: BridgeServerOptions) {
     this.socketPath = options.socketPath;
     this.generationId = options.generationId;
-    this.dshVersion = options.dshVersion ?? DSH_PINNED_VERSION;
+    this.dshVersion = options.dshVersion;
     this.onMethodCallback = options.onMethod;
   }
 

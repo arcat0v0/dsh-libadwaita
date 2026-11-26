@@ -42,6 +42,7 @@ pub enum SupervisorError {
     },
     AlreadyRunning,
     ProcessSpawnFailed(String),
+    RuntimeVersion(String),
     ConnectionFailed(ConnectionError),
     HandshakeFailed(String),
     ProtocolMismatch {
@@ -61,6 +62,7 @@ impl fmt::Display for SupervisorError {
             }
             Self::AlreadyRunning => write!(f, "Another dsh instance is already running"),
             Self::ProcessSpawnFailed(s) => write!(f, "Failed to spawn process: {}", s),
+            Self::RuntimeVersion(message) => f.write_str(message),
             Self::ConnectionFailed(e) => write!(f, "Connection failed: {}", e),
             Self::HandshakeFailed(s) => write!(f, "Handshake failed: {}", s),
             Self::ProtocolMismatch { expected, actual } => {
@@ -175,7 +177,7 @@ impl Default for ProfileTemplateConfig {
             bridge_bundle_path_or_url: "file:///usr/lib/dsh-libadwaita/bridge".to_string(),
             disabled_rows: vec!["hmr".to_string(), "credentials".to_string()],
             llm_base_url: None,
-            schema_version: 1,
+            schema_version: 2,
         }
     }
 }
@@ -193,7 +195,7 @@ pub fn resolve_bridge_bundle_path() -> String {
         return system_path.display().to_string();
     }
 
-    let dev_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bridge");
+    let dev_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bridge/dist/profile");
     dev_path
         .canonicalize()
         .unwrap_or(dev_path)
@@ -221,7 +223,6 @@ pub fn generate_profile_package_json(config: &ProfileTemplateConfig) -> String {
             }
         },
         "dependencies": {
-            "@deepseek-ai/dsh-base": "0.2.2-rc.1",
             "@dsh-libadwaita/bridge": bridge_dep
         },
         "managedProfile": {
@@ -257,90 +258,108 @@ pub fn ensure_managed_profile(
     config: &ProfileTemplateConfig,
 ) -> Result<bool, SupervisorError> {
     let profile_dir = dsh_home.join("profiles").join(&config.profile_name);
-    fs::create_dir_all(&profile_dir)?;
-
     let nm_scope_dir = profile_dir.join("node_modules/@dsh-libadwaita");
     fs::create_dir_all(&nm_scope_dir)?;
     let link_path = nm_scope_dir.join("bridge");
-    if link_path.is_symlink() || link_path.exists() {
-        let _ = fs::remove_file(&link_path);
-    }
-    let target_dir = if let Some(stripped) = config.bridge_bundle_path_or_url.strip_prefix("file:") {
-        PathBuf::from(stripped)
-    } else {
-        PathBuf::from(&config.bridge_bundle_path_or_url)
-    };
-    let _ = std::os::unix::fs::symlink(&target_dir, &link_path);
+    let target_dir = bridge_bundle_dir(config);
+    link_bridge_bundle(&profile_dir, &link_path, target_dir)?;
 
     let pkg_path = profile_dir.join("package.json");
-    let patch_path = profile_dir.join("cordis.patch.yml");
-
-    let needs_update = if pkg_path.exists() && patch_path.exists() {
-        let existing = fs::read_to_string(&pkg_path).unwrap_or_default();
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&existing) {
-            let cur_ver = parsed["managedProfile"]["schemaVersion"].as_u64().unwrap_or(0);
-            let bridge_dep = parsed["dependencies"]["@dsh-libadwaita/bridge"].as_str().unwrap_or_default();
-            let expected_dep = if config.bridge_bundle_path_or_url.starts_with("file:") {
-                config.bridge_bundle_path_or_url.clone()
-            } else {
-                format!("file:{}", config.bridge_bundle_path_or_url)
-            };
-            let patch_content = fs::read_to_string(&patch_path).unwrap_or_default();
-            let expected_patch = generate_cordis_patch_yml(config);
-            cur_ver != config.schema_version as u64 || bridge_dep != expected_dep || patch_content != expected_patch
-        } else {
-            true
-        }
-    } else {
-        true
+    let expected: serde_json::Value = serde_json::from_str(&generate_profile_package_json(config))
+        .map_err(std::io::Error::other)?;
+    let existing = read_optional(&pkg_path)?;
+    let mut manifest = match &existing {
+        Some(content) => serde_json::from_str(content).map_err(std::io::Error::other)?,
+        None => expected.clone(),
     };
+    let original = manifest.clone();
+    manifest["managedProfile"]["schemaVersion"] = expected["managedProfile"]["schemaVersion"].clone();
+    manifest["dependencies"]["@dsh-libadwaita/bridge"] = expected["dependencies"]["@dsh-libadwaita/bridge"].clone();
+    if let Some(dependencies) = manifest["dependencies"].as_object_mut() {
+        dependencies.remove("@deepseek-ai/dsh-base");
+    }
+    let bundles = &mut manifest["dsh"]["profile"]["bundles"];
+    if bundles.is_null() {
+        *bundles = expected["dsh"]["profile"]["bundles"].clone();
+    }
+    let changed = existing.is_none() || original != manifest;
+    if changed {
+        let content = serde_json::to_string_pretty(&manifest).map_err(std::io::Error::other)?;
+        fs::write(pkg_path, content)?;
+    }
 
-    if needs_update {
-        let pkg_content = generate_profile_package_json(config);
-        let patch_content = generate_cordis_patch_yml(config);
+    let patch_path = profile_dir.join("cordis.patch.yml");
+    let workspace_path = profile_dir.join("pnpm-workspace.yaml");
+    let patch_created = write_if_missing(&patch_path, &generate_cordis_patch_yml(config))?;
+    let workspace_created = write_if_missing(
+        &workspace_path,
+        "packages:\n  - .\n\nnodeLinker: hoisted\nautoInstallPeers: false\n",
+    )?;
+    Ok(changed || patch_created || workspace_created)
+}
 
-        fs::write(&pkg_path, pkg_content)?;
-        fs::write(&patch_path, patch_content)?;
-        Ok(true)
-    } else {
-        Ok(false)
+fn link_bridge_bundle(profile_dir: &Path, link_path: &Path, target_dir: &Path) -> std::io::Result<()> {
+    let target_dir = std::path::absolute(target_dir)?;
+    if fs::read_link(link_path).ok().as_deref() == Some(target_dir.as_path()) {
+        return Ok(());
+    }
+    if link_path.is_symlink() {
+        fs::remove_file(link_path)?;
+    } else if link_path.exists() {
+        let package: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(link_path.join("package.json"))?)
+                .map_err(std::io::Error::other)?;
+        if package["name"].as_str() != Some("@dsh-libadwaita/bridge") {
+            return Err(std::io::Error::other(format!("Unexpected package at {}", link_path.display())));
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let backup = profile_dir.join(format!(".previous-bridge-{stamp}"));
+        fs::rename(link_path, &backup)?;
+        if let Err(error) = std::os::unix::fs::symlink(&target_dir, link_path) {
+            fs::rename(backup, link_path)?;
+            return Err(error);
+        }
+        return Ok(());
+    }
+    std::os::unix::fs::symlink(target_dir, link_path)
+}
+
+fn bridge_bundle_dir(config: &ProfileTemplateConfig) -> &Path {
+    let path = &config.bridge_bundle_path_or_url;
+    Path::new(path.strip_prefix("file:").unwrap_or(path))
+}
+
+fn read_optional(path: &Path) -> std::io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
+
+fn write_if_missing(path: &Path, content: &str) -> std::io::Result<bool> {
+    use std::io::Write;
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut file) => {
+            file.write_all(content.as_bytes())?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn set_socket_permissions_0600(path: &Path) -> Result<(), SupervisorError> {
     let permissions = fs::Permissions::from_mode(0o600);
     fs::set_permissions(path, permissions)?;
     Ok(())
 }
 
-const SYSTEM_BUNDLE_DSH: &str = "/usr/lib/dsh-libadwaita/bridge/node_modules/.bin/dsh";
-
-pub fn resolve_dsh_bin(
-    env_value: Option<String>,
-    path_has_dsh: bool,
-    system_bundle_dsh_exists: bool,
-) -> String {
-    if let Some(value) = env_value {
-        return value;
-    }
-    if path_has_dsh {
-        return "dsh".to_string();
-    }
-    if system_bundle_dsh_exists {
-        return SYSTEM_BUNDLE_DSH.to_string();
-    }
-    "dsh".to_string()
-}
-
-fn path_has_dsh_executable() -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&path).any(|dir| {
-        let candidate = dir.join("dsh");
-        std::fs::metadata(&candidate)
-            .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
-    })
+pub fn resolve_dsh_bin(env_value: Option<String>) -> String {
+    env_value.unwrap_or_else(|| "dsh".to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -372,11 +391,7 @@ impl Default for SupervisorConfig {
             }
         };
 
-        let dsh_bin = resolve_dsh_bin(
-            std::env::var("DSH_BIN").ok(),
-            path_has_dsh_executable(),
-            Path::new(SYSTEM_BUNDLE_DSH).exists(),
-        );
+        let dsh_bin = resolve_dsh_bin(std::env::var("DSH_BIN").ok());
 
         Self {
             dsh_home,
@@ -441,9 +456,74 @@ impl HarnessSupervisor {
             sm.transition(SupervisorState::Starting)?;
         }
 
-        ensure_managed_profile(&self.config.dsh_home, &self.config.profile_config)?;
+        let result = self.start_inner().await;
+        if result.is_err() {
+            if let Some(mut child) = self.child.lock().await.take() {
+                let _ = child.kill().await;
+            }
+            if let Some(path) = self.socket_path.write().await.take() {
+                let _ = fs::remove_file(path);
+            }
+            self.cleanup_lock();
+            let _ = self.state_machine.lock().await.transition(SupervisorState::Failed);
+        }
+        result
+    }
 
-        let lock_path = self.config.dsh_home.join(".instance.lock");        let lock = OpenOptions::new()
+    fn dsh_command(&self) -> Command {
+        if self.config.dsh_bin.ends_with(".js") {
+            let mut cmd = Command::new("node");
+            cmd.arg(&self.config.dsh_bin);
+            cmd
+        } else {
+            Command::new(&self.config.dsh_bin)
+        }
+    }
+
+    async fn check_runtime_version(&self) -> Result<String, SupervisorError> {
+        let manifest_path = bridge_bundle_dir(&self.config.profile_config).join("package.json");
+        let manifest = fs::read_to_string(&manifest_path).map_err(|err| {
+            SupervisorError::RuntimeVersion(format!(
+                "Could not read the bridge manifest at {}: {err}. Build or install the bridge bundle.",
+                manifest_path.display()
+            ))
+        })?;
+        let manifest: serde_json::Value = serde_json::from_str(&manifest).map_err(std::io::Error::other)?;
+        let required = manifest["engines"]["dsh"].as_str().ok_or_else(|| {
+            SupervisorError::RuntimeVersion("The bridge manifest does not declare a compatible dsh version.".into())
+        })?;
+        let mut cmd = self.dsh_command();
+        cmd.arg("--version")
+            .env("DSH_HOME", &self.config.dsh_home)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let bin = &self.config.dsh_bin;
+        let output = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+            .await
+            .map_err(|_| SupervisorError::RuntimeVersion(format!("Timed out checking {bin} --version.")))?
+            .map_err(|err| SupervisorError::RuntimeVersion(format!(
+                "Could not run {bin} --version: {err}. Install dsh or set DSH_BIN."
+            )))?;
+        let actual = String::from_utf8_lossy(&output.stdout);
+        let actual = actual.trim();
+        if !output.status.success() || actual.is_empty() {
+            return Err(SupervisorError::RuntimeVersion(format!("Could not determine the version of {bin} ({}).", output.status)));
+        }
+        if actual != required {
+            return Err(SupervisorError::RuntimeVersion(format!(
+                "Incompatible dsh at {bin}: found {actual}, but this bridge supports {required}. Select a compatible installation with DSH_BIN."
+            )));
+        }
+        Ok(actual.to_owned())
+    }
+
+    async fn start_inner(&self) -> Result<InitializeResult, SupervisorError> {
+        let dsh_version = self.check_runtime_version().await?;
+        fs::create_dir_all(&self.config.dsh_home)?;
+
+        let lock_path = self.config.dsh_home.join(".instance.lock");
+        let lock = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -454,12 +534,11 @@ impl HarnessSupervisor {
 
         unsafe {
             if libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&lock), libc::LOCK_EX | libc::LOCK_NB) != 0 {
-                let mut sm = self.state_machine.lock().await;
-                let _ = sm.transition(SupervisorState::Failed);
                 return Err(SupervisorError::AlreadyRunning);
             }
         }
         *self.lock_file.lock().await = Some(lock);
+        ensure_managed_profile(&self.config.dsh_home, &self.config.profile_config)?;
 
         fs::create_dir_all(&self.config.runtime_dir)?;
         let _ = fs::set_permissions(&self.config.runtime_dir, fs::Permissions::from_mode(0o700));
@@ -475,18 +554,13 @@ impl HarnessSupervisor {
         let socket_path = self.config.runtime_dir.join(sock_name);
         *self.socket_path.write().await = Some(socket_path.clone());
 
-        let mut cmd = if self.config.dsh_bin.ends_with(".js") {
-            let mut c = Command::new("node");
-            c.arg(&self.config.dsh_bin);
-            c
-        } else {
-            Command::new(&self.config.dsh_bin)
-        };
+        let mut cmd = self.dsh_command();
         cmd.arg("--profile")
             .arg(&self.config.profile_config.profile_name)
             .env("DSH_HOME", &self.config.dsh_home)
             .env("XDG_RUNTIME_DIR", &self.config.runtime_dir)
             .env("DSH_LIBADWAITA_SOCKET", &socket_path)
+            .kill_on_drop(true)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -500,10 +574,7 @@ impl HarnessSupervisor {
             });
         }
 
-        let mut child = cmd.spawn().map_err(|e| {
-            let _ = self.cleanup_lock();
-            SupervisorError::ProcessSpawnFailed(e.to_string())
-        })?;
+        let mut child = cmd.spawn().map_err(|err| SupervisorError::ProcessSpawnFailed(err.to_string()))?;
 
         if let Some(mut stdout) = child.stdout.take() {
             let violations = self.stdout_purity_violations.clone();
@@ -549,7 +620,6 @@ impl HarnessSupervisor {
         let conn = match connection {
             Some(c) => c,
             None => {
-                let _ = self.stop().await;
                 return Err(SupervisorError::Timeout);
             }
         };
@@ -566,17 +636,22 @@ impl HarnessSupervisor {
         {
             Ok(res) => res,
             Err(e) => {
-                let _ = self.stop().await;
                 return Err(SupervisorError::HandshakeFailed(e.to_string()));
             }
         };
 
         if init_result.protocol_version != PROTOCOL_VERSION {
-            let _ = self.stop().await;
             return Err(SupervisorError::ProtocolMismatch {
                 expected: PROTOCOL_VERSION,
                 actual: init_result.protocol_version,
             });
+        }
+
+        if init_result.dsh_version != dsh_version {
+            return Err(SupervisorError::HandshakeFailed(format!(
+                "dsh reported version {} after the version check found {dsh_version}",
+                init_result.dsh_version
+            )));
         }
 
         self.generation_tracker
@@ -639,12 +714,10 @@ impl HarnessSupervisor {
     fn cleanup_lock(&self) {
         if let Ok(mut guard) = self.lock_file.try_lock() {
             if let Some(file) = guard.take() {
-                unsafe {
-                    libc::flock(std::os::unix::io::AsRawFd::as_raw_fd(&file), libc::LOCK_UN);
-                }
+                let lock_path = self.config.dsh_home.join(".instance.lock");
+                let _ = fs::remove_file(lock_path);
+                drop(file);
             }
         }
-        let lock_path = self.config.dsh_home.join(".instance.lock");
-        let _ = fs::remove_file(lock_path);
     }
 }

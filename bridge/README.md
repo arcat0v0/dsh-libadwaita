@@ -2,7 +2,8 @@
 
 Linux GTK4/libadwaita 原生客户端专用的 dsh bridge bundle。
 
-锁定上游版本：`@deepseek-ai/dsh` `0.2.2-rc.1`  
+兼容的系统 dsh 为 `@deepseek-ai/dsh` `0.2.2-rc.5`。
+
 传输：Unix domain socket (0600)，NDJSON JSON-RPC 2.0 (JsonRpcLineTransport)
 
 ---
@@ -18,6 +19,7 @@ $XDG_DATA_HOME/dsh-libadwaita/
     └── libadwaita/
         ├── package.json
         ├── cordis.patch.yml
+        ├── pnpm-workspace.yaml
         └── node_modules/
             └── @dsh-libadwaita/
                 └── bridge -> /usr/lib/dsh-libadwaita/bridge (符号链接指向系统安装位置)
@@ -41,13 +43,12 @@ $XDG_DATA_HOME/dsh-libadwaita/
     }
   },
   "dependencies": {
-    "@deepseek-ai/dsh-base": "0.2.2-rc.1",
     "@dsh-libadwaita/bridge": "file:/usr/lib/dsh-libadwaita/bridge"
   }
 }
 ```
 
-> **注意**：开发环境下，`@dsh-libadwaita/bridge` 的路径替换为实际的本地代码目录绝对路径。在生成 profile 时，必须在 `node_modules/@dsh-libadwaita/bridge` 创建指向 bridge bundle 目录的软链接，以便 Node 模块解析器与 dsh 的 `createRequire(anchor).resolve.paths(...)` 能够双锚点正确定位。
+> **注意**：开发环境下，`@dsh-libadwaita/bridge` 指向 `pnpm build` 生成的 `dist/profile` 的绝对路径。在生成 profile 时，必须在 `node_modules/@dsh-libadwaita/bridge` 创建指向 bridge bundle 目录的软链接，以便 Node 模块解析器与 dsh 的 `createRequire(anchor).resolve.paths(...)` 能够双锚点正确定位。
 
 ### 1.3 `cordis.patch.yml` 精确内容（生产配置）
 
@@ -66,8 +67,8 @@ $XDG_DATA_HOME/dsh-libadwaita/
 
 #### 关键行 ID 与覆盖语义
 - **`id: hmr`**（模块名 `'@deepseek-ai/dsh-hmr'`）：在生产配置中显式禁用 config-only HMR，保证运行期长连接观察到的服务拓扑稳定，不被动态重载中断。
-- **`id: credentials`**（模块名 `'@deepseek-ai/dsh-credentials-local'`）：必须禁用。上游该行会在本地磁盘 `$DSH_HOME` 写入明文 `.credentials.yaml` 文件；将其禁用后，bridge bundle 挂载的内存凭据提供方接管 `ctx.credentials`，完全杜绝磁盘秘钥泄露。
-- **bridge bundle 自身 patch**：`bridge/cordis.patch.yml` 在 `@deepseek-ai/dsh-base` 之上插入 `tool-ask-user`、`file-reference-local`、`workspace`、`message-feedback`、`schedule`、`terminal`、`terminal-bash`、`bridge-credentials` 与 `bridge` 行。GUI 无需在 profile 用户层重复声明这些行。
+- **`id: credentials`**（模块名 `'@deepseek-ai/dsh-credentials-local'`）：必须禁用。上游该行会在本地磁盘 `$DSH_HOME` 写入明文 `.credentials.yaml` 文件；将其禁用后，bridge bundle 接管 `ctx.credentials`，通过内存注入 API key，并将账号授权记录存入桌面 Secret Service。
+- **bridge bundle 自身 patch**：`bridge/cordis.patch.yml` 在 `@deepseek-ai/dsh-base` 之上插入 `tool-ask-user`、`file-reference-local`、`workspace`、`message-feedback`、`schedule`、`terminal`、`terminal-bash`、`webserver`、`bridge-credentials` 与 `bridge` 行。GUI 无需在 profile 用户层重复声明这些行。
 
 ### 1.4 测试 Profile 补丁（仅供测试，禁止进生产）
 

@@ -233,7 +233,9 @@ describe('Gap batch D', { timeout: 90_000 }, () => {
   });
 
   it('reads the base account state', async () => {
-    const harness = await createDshHarness();
+    const harness = await createDshHarness(undefined, {
+      env: { DSH_LIBADWAITA_SECRET_TOOL: '/usr/bin/false' },
+    });
     try {
       await initialize(harness);
       const status = (await harness.transport.request(

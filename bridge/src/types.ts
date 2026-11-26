@@ -1,5 +1,4 @@
 export const PROTOCOL_VERSION = 1;
-export const DSH_PINNED_VERSION = '0.2.2-rc.1';
 
 export const BRIDGE_ERROR_CODES = {
   INTERNAL_ERROR: -32000,

@@ -6,13 +6,13 @@ use crate::ui::controller::{tokio_runtime, SessionController};
 use adw::prelude::*;
 use gtk4::prelude::*;
 use libadwaita as adw;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc::unbounded_channel, RwLock};
 
-const DSH_VERSION_FALLBACK: &str = "0.2.2-rc.1";
+const DSH_VERSION_FALLBACK: &str = "Not connected";
 const PROTOCOL_VERSION_FALLBACK: &str = "1";
 
 #[derive(Clone)]
@@ -82,6 +82,82 @@ where
     });
     receiver
 }
+async fn account_sign_in_request<P: serde::Serialize + Send + 'static>(
+    conn: Arc<RwLock<Option<BridgeConnection>>>,
+    method: &'static str,
+    params: P,
+) -> Option<AccountView> {
+    rpc_receiver::<_, AccountStatusResult>(conn, method, params, Duration::from_secs(10))
+        .recv()
+        .await?
+        .ok()
+        .map(|result| result.state)
+}
+
+async fn run_account_sign_in(
+    conn: Arc<RwLock<Option<BridgeConnection>>>,
+    cancel_requested: &Cell<bool>,
+    note: &gtk4::Label,
+) -> &'static str {
+    let Some(mut state) = account_sign_in_request(conn.clone(), METHOD_ACCOUNT_SIGN_IN, serde_json::json!({})).await else {
+        return "Could not start browser sign-in. Check the connection and try again.";
+    };
+    let Some(attempt_id) = state.attempt.as_ref().map(|attempt| attempt.id.clone()) else {
+        return "Sign-in attempt unavailable. Try again.";
+    };
+    let mut browser_opened = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(600);
+    let outcome = loop {
+        let Some(attempt) = state.attempt.filter(|attempt| attempt.id == attempt_id) else {
+            return "Sign-in attempt is no longer active.";
+        };
+        match attempt.phase {
+            AccountSignInPhase::Succeeded => return "Signed in. Account credentials saved.",
+            AccountSignInPhase::Cancelled => return "Sign-in cancelled.",
+            AccountSignInPhase::Expired => return "Sign-in expired. Try again.",
+            AccountSignInPhase::Failed => return match attempt.error_code.as_deref() {
+                Some("storage") => "Could not save account credentials. Unlock your desktop keyring and try again.",
+                _ => "DeepSeek sign-in failed. Try again.",
+            },
+            _ => {}
+        }
+        if cancel_requested.get() {
+            break "Sign-in cancelled.";
+        }
+        if std::time::Instant::now() >= deadline {
+            break "Sign-in timed out. Try again.";
+        }
+        match attempt.phase {
+            AccountSignInPhase::WaitingBrowser if !browser_opened => {
+                if let Some(url) = attempt.authorize_url.as_deref() {
+                    let valid = gtk4::glib::Uri::parse(url, gtk4::glib::UriFlags::NONE)
+                        .is_ok_and(|uri| uri.scheme() == "https" && uri.host().is_some() && uri.userinfo().is_none());
+                    if !valid || gtk4::gio::AppInfo::launch_default_for_uri(url, None::<&gtk4::gio::AppLaunchContext>).is_err() {
+                        break "Could not open the sign-in page in your browser.";
+                    }
+                    browser_opened = true;
+                    note.set_label("Complete sign-in in your browser…");
+                }
+            }
+            AccountSignInPhase::Exchanging | AccountSignInPhase::Committing => {
+                note.set_label("Finishing sign-in…");
+            }
+            _ => {}
+        }
+        gtk4::glib::timeout_future(Duration::from_millis(600)).await;
+        let Some(current) = account_sign_in_request(conn.clone(), METHOD_ACCOUNT_STATUS, serde_json::json!({})).await else {
+            break "Could not get sign-in status. Check the connection and try again.";
+        };
+        state = current;
+    };
+    let cancelled = account_sign_in_request(conn, METHOD_ACCOUNT_CANCEL_SIGN_IN, AccountCancelSignInParams { attempt_id }).await;
+    match cancelled.and_then(|state| state.attempt).map(|attempt| attempt.phase) {
+        Some(AccountSignInPhase::Succeeded) => "Signed in. Account credentials saved.",
+        Some(AccountSignInPhase::Cancelled | AccountSignInPhase::Expired | AccountSignInPhase::Failed) => outcome,
+        _ => "Could not confirm the sign-in was cancelled. Check account status before retrying.",
+    }
+}
+
 fn spawn_settings_mutate(
     conn: Arc<RwLock<Option<BridgeConnection>>>,
     params: SettingsMutateParams,
@@ -802,19 +878,10 @@ pub fn build_preferences_dialog(
             gtk4::glib::MainContext::default().spawn_local(async move {
                 let mut rx = rx;
                 match rx.recv().await {
-                    Some(Ok(result)) => {
-                        let authenticated = result.state["authenticated"].as_bool();
-                        match authenticated {
-                            Some(true) => status.set_subtitle("Key saved; account status verified"),
-                            Some(false) => {
-                                status.set_subtitle("Key saved; account reports not authenticated")
-                            }
-                            None => status.set_subtitle(&format!(
-                                "Key saved; account state: {}",
-                                result.state
-                            )),
-                        }
-                    }
+                    Some(Ok(result)) => status.set_subtitle(match result.state.status {
+                        AccountStatus::CredentialStored => "Key saved. A DeepSeek account is also connected.",
+                        AccountStatus::SignedOut => "Key saved. No DeepSeek account is connected.",
+                    }),
                     Some(Err(_)) | None => {
                         status.set_subtitle("Key saved; verification unavailable (offline or service missing)")
                     }
@@ -1231,11 +1298,17 @@ pub fn build_preferences_dialog(
         .label("Sign out")
         .css_classes(["destructive-action"])
         .build();
+    let account_sign_in = gtk4::Button::with_label("Sign in with browser");
+    account_sign_in.add_css_class("suggested-action");
+    let account_cancel = gtk4::Button::with_label("Cancel sign-in");
+    account_cancel.set_visible(false);
+    account_actions.append(&account_sign_in);
+    account_actions.append(&account_cancel);
     account_actions.append(&account_refresh);
     account_actions.append(&account_sign_out);
     account_group.add(&account_actions);
     let browser_note = gtk4::Label::builder()
-        .label("Browser sign-in is unavailable: it requires the Web Host callback, which this native client does not provide.")
+        .label("")
         .wrap(true)
         .xalign(0.0)
         .css_classes(["dim-label", "caption"])
@@ -1265,9 +1338,10 @@ pub fn build_preferences_dialog(
             gtk4::glib::MainContext::default().spawn_local(async move {
                 let mut rx = status_rx;
                 if let Some(Ok(result)) = rx.recv().await {
-                    let text = serde_json::to_string_pretty(&result.state)
-                        .unwrap_or_else(|_| result.state.to_string());
-                    state_for_status.set_label(&text);
+                    state_for_status.set_label(match result.state.status {
+                        AccountStatus::SignedOut => "Signed out",
+                        AccountStatus::CredentialStored => "Account credentials saved",
+                    });
                 } else {
                     state_for_status.set_label("Account status unavailable");
                 }
@@ -1316,8 +1390,46 @@ pub fn build_preferences_dialog(
     };
     let load_for_button = load_account.clone();
     account_refresh.connect_clicked(move |_| load_for_button());
+    let cancel_requested = Rc::new(Cell::new(false));
+    let cancel_from_button = cancel_requested.clone();
+    account_cancel.connect_clicked(move |button| {
+        cancel_from_button.set(true);
+        button.set_sensitive(false);
+    });
+    let cancel_on_close = cancel_requested.clone();
+    dialog.connect_closed(move |_| cancel_on_close.set(true));
+    account_sign_in.set_sensitive(account_conn.is_some());
+    let sign_in_conn = account_conn.clone();
+    let refresh_after_login = load_account.clone();
+    let sign_out_during_login = account_sign_out.clone();
+    account_sign_in.connect_clicked(move |button| {
+        let Some(conn) = sign_in_conn.clone() else {
+            return;
+        };
+        let cancel_requested = cancel_requested.clone();
+        cancel_requested.set(false);
+        button.set_sensitive(false);
+        account_cancel.set_sensitive(true);
+        account_cancel.set_visible(true);
+        sign_out_during_login.set_sensitive(false);
+        let button = button.clone();
+        let cancel = account_cancel.clone();
+        let sign_out = sign_out_during_login.clone();
+        let note = browser_note.clone();
+        let refresh = refresh_after_login.clone();
+        gtk4::glib::MainContext::default().spawn_local(async move {
+            note.set_label("Preparing browser sign-in…");
+            let outcome = run_account_sign_in(conn, &cancel_requested, &note).await;
+            note.set_label(outcome);
+            cancel.set_visible(false);
+            sign_out.set_sensitive(true);
+            button.set_sensitive(true);
+            refresh();
+        });
+    });
     let sign_out_conn = account_conn.clone();
     let state_for_sign_out = account_state_label.clone();
+    let refresh_after_sign_out = load_account.clone();
     account_sign_out.connect_clicked(move |_| {
         let Some(conn) = sign_out_conn.clone() else {
             return;
@@ -1329,13 +1441,11 @@ pub fn build_preferences_dialog(
             Duration::from_secs(10),
         );
         let label = state_for_sign_out.clone();
+        let refresh = refresh_after_sign_out.clone();
         gtk4::glib::MainContext::default().spawn_local(async move {
             let mut rx = rx;
             match rx.recv().await {
-                Some(Ok(result)) => label.set_label(&format!(
-                    "Signed out: {}",
-                    serde_json::to_string(&result.state).unwrap_or_default()
-                )),
+                Some(Ok(result)) if result.state.status == AccountStatus::SignedOut => refresh(),
                 _ => label.set_label("Sign out failed"),
             }
         });

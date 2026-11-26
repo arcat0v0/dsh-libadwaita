@@ -1771,6 +1771,8 @@ pub const METHOD_CREDENTIALS_RECORDS_READ: &str = "libadwaita/credentials/record
 pub const METHOD_CREDENTIALS_RECORDS_MODIFY: &str = "libadwaita/credentials/records/modify";
 pub const METHOD_CREDENTIALS_RECORDS_DELETE: &str = "libadwaita/credentials/records/delete";
 pub const METHOD_ACCOUNT_STATUS: &str = "libadwaita/account/status";
+pub const METHOD_ACCOUNT_SIGN_IN: &str = "libadwaita/account/sign-in";
+pub const METHOD_ACCOUNT_CANCEL_SIGN_IN: &str = "libadwaita/account/cancel-sign-in";
 pub const METHOD_ACCOUNT_PROFILE: &str = "libadwaita/account/profile";
 pub const METHOD_ACCOUNT_BALANCE: &str = "libadwaita/account/balance";
 pub const METHOD_ACCOUNT_SIGN_OUT: &str = "libadwaita/account/sign-out";
@@ -2407,7 +2409,57 @@ pub struct CredentialRecordMutationResult {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountStatusResult {
-    pub state: serde_json::Value,
+    pub state: AccountView,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccountStatus {
+    SignedOut,
+    CredentialStored,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccountSignInPhase {
+    Initializing,
+    WaitingBrowser,
+    Exchanging,
+    Committing,
+    Succeeded,
+    Cancelled,
+    Expired,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AccountView {
+    pub status: AccountStatus,
+    pub attempt: Option<AccountSignInAttempt>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSignInAttempt {
+    pub id: String,
+    pub phase: AccountSignInPhase,
+    pub authorize_url: Option<String>,
+    pub error_code: Option<String>,
+}
+
+impl std::fmt::Debug for AccountSignInAttempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountSignInAttempt")
+            .field("phase", &self.phase)
+            .field("error_code", &self.error_code)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountCancelSignInParams {
+    pub attempt_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2422,7 +2474,7 @@ pub struct AccountBalanceResult {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountSignOutResult {
-    pub state: serde_json::Value,
+    pub state: AccountView,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

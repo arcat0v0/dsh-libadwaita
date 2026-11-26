@@ -1,10 +1,8 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
-import path from 'node:path';
 import { describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
 import { JsonRpcLineTransport } from '@deepseek-ai/dsh-sdk-protocol';
 import type {
   CredentialsStatusResult,
@@ -16,10 +14,7 @@ import type {
   SessionPromptResult,
   SessionWorkdirGetResult,
 } from '../../src/types.js';
-import { createDshHarness } from './harness.js';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+import { createDshHarness, dshBin } from './harness.js';
 
 describe('Real dsh integration tests', { timeout: 60_000 }, () => {
   it('performs handshake and rejects protocol version mismatch', async () => {
@@ -31,7 +26,11 @@ describe('Real dsh integration tests', { timeout: 60_000 }, () => {
       })) as InitializeResult;
 
       assert.equal(initRes.protocolVersion, 1);
-      assert.equal(initRes.dshVersion, '0.2.2-rc.1');
+      const runtimeVersion = execFileSync(dshBin, ['--version'], {
+        encoding: 'utf8',
+      }).trim();
+      assert.match(runtimeVersion, /^\d+\.\d+\.\d+/);
+      assert.equal(initRes.dshVersion, runtimeVersion);
       assert.equal(initRes.profileName, 'libadwaita');
       assert.ok(initRes.generationId);
       assert.equal(initRes.serverInfo.name, 'dsh-libadwaita-bridge');
@@ -482,19 +481,7 @@ describe('Real dsh integration tests', { timeout: 60_000 }, () => {
         fs.unlinkSync(harness.socketPath);
       } catch {}
 
-      const dshBinPath = path.resolve(
-        __dirname,
-        '../../../node_modules/@deepseek-ai/dsh/lib/bin.js',
-      );
-      const dshProc2 = spawn(process.execPath, [dshBinPath, '--profile', 'libadwaita'], {
-        env: {
-          ...process.env,
-          DSH_HOME: harness.homeDir,
-          XDG_RUNTIME_DIR: harness.runtimeDir,
-          DSH_LIBADWAITA_SOCKET: harness.socketPath,
-        },
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
+      const dshProc2 = harness.launchDsh();
 
       let clientSock2: net.Socket | undefined;
       for (let i = 0; i < 30; i++) {

@@ -1,7 +1,7 @@
 # dsh-libadwaita 桥接协议规范（Bridge Protocol v1）
 
 - 协议版本：`1`
-- 锁定上游版本：`@deepseek-ai/dsh` `0.2.2-rc.1`
+- 当前兼容的系统 dsh：`@deepseek-ai/dsh` `0.2.2-rc.5`
 - 状态：定稿规范（阶段 2 权威实施依据）
 - 文档定位：Rust 客户端（`app/`）与 TypeScript 桥接服务（`bridge/`）之间的通信协议唯一契约。Rust 开发者应仅凭本文档即可完整实现 `BridgeConnection` 与上层领域模型，无需查阅 TypeScript 源码。
 
@@ -20,7 +20,7 @@
 ### 1.2 进程与网络边界
 
 - **单一连接**：GUI 进程（Rust 单二进制）为唯一客户端；`dsh --profile libadwaita` 进程（Node.js 运行时）内的 bridge 为唯一服务端。
-- **传输介质**：Unix Domain Socket，文件权限强制为 `0600`（仅当前用户可读写），位于 `$XDG_RUNTIME_DIR/dsh-libadwaita/dsh-<pid>-<random>.sock`。禁止监听任何 TCP 端口。
+- **传输介质**：Unix Domain Socket，文件权限强制为 `0600`（仅当前用户可读写），位于 `$XDG_RUNTIME_DIR/dsh-libadwaita/dsh-<pid>-<random>.sock`。账号授权回调使用单独的回环 HTTP 端口，见 §6.12。
 - **帧协议**：NDJSON（Newline-Delimited JSON-RPC 2.0），以 `\n`（ASCII 0x0A）为帧终止符。每一行为一个完整的 JSON 对象，UTF-8 编码，禁止多字节分割或行内未转义换行。底层复用 `@deepseek-ai/dsh-sdk-protocol` 的 `JsonRpcLineTransport` 语义。
 - **纯净标准输出**：dsh 进程的 `stdout` 严格保持 0 字节输出，绝不允许任何控制台日志、调试信息污染标准输出；全部运行时诊断、Cordis 框架输出与警告一律经由 `stderr` 写入。
 
@@ -299,6 +299,8 @@ GUI 连接 Socket 后的第一个请求必须为 `libadwaita/initialize`。在�
 | `libadwaita/credentials/records/modify` | 写入凭据记录 | `CredentialProvider.modifyRecord` |
 | `libadwaita/credentials/records/delete` | 删除凭据记录 | `CredentialProvider.deleteRecord` |
 | `libadwaita/account/status` | 读取账号状态 | `ctx.deepseekAccount.getState` |
+| `libadwaita/account/sign-in` | 发起浏览器授权 | `ctx.deepseekAccount.startSignIn` |
+| `libadwaita/account/cancel-sign-in` | 取消指定登录尝试 | `ctx.deepseekAccount.cancelSignIn` |
 | `libadwaita/account/profile` | 读取账号资料 | `ctx.deepseekAccount.getProfile` |
 | `libadwaita/account/balance` | 读取账号余额 | `ctx.deepseekAccount.getBalance` |
 | `libadwaita/account/sign-out` | 退出账号 | `ctx.deepseekAccount.signOut` |
@@ -1034,7 +1036,9 @@ Bridge bundle patch 挂载 `@deepseek-ai/dsh-plugin-market`（行 `plugin-market
 
 #### 账号
 
-`account/status` 返回 `{state}`，`account/profile` / `account/balance` 返回只读资料/余额，`account/sign-out` 返回 `{state}`。均调用 base 的 `ctx.deepseekAccount`；浏览器 OAuth 登录流程依赖 Host webServer 回调，不在本协议内实现（见 §11）。
+`account/status` 返回 `{state}`。`account/profile` 与 `account/balance` 分别返回只读资料和余额。`account/sign-in` 接收 `{}`，`account/cancel-sign-in` 接收 `{attemptId}`，两者与 `account/sign-out` 都返回 `{state}`。
+
+`state.status` 为 `signed-out` 或 `credential-stored`。`state.attempt` 包含 `id`、`phase`，并可包含 `authorizeUrl`、`expiresAt` 与 `errorCode`。桌面客户端轮询 `account/status`，在 `waiting-browser` 阶段打开 `authorizeUrl`。系统 dsh 处理 `127.0.0.1` 上的 `/oauth/callback` 与 PKCE 校验。账号授权记录由桥接凭据服务提交到 Secret Service。
 
 ### 6.13 计划任务与交互终端
 
@@ -1711,7 +1715,7 @@ Bridge patch 挂载 `@deepseek-ai/dsh-terminal` 与 `@deepseek-ai/dsh-terminal-b
 
 14. **G17 模型发现/Provider 目录的 base 限制**：base 只有 `llm-pi-ai` 注册 `discoverModels`，且具体协议需该构建支持模型列表；不支持时返回 `-32044`。`web-search/providers` 返回 `ctx.web.listProviders()`，本机 base-only 组合中列表为空；协议不合成 provider。
 
-15. **G18 浏览器登录不在协议内**：`ctx.deepseekAccount` 的 OAuth 回调依赖 Host webServer（`packages/credentials/deepseek-account-platform`），base-only 组合无 webServer；本协议只提供状态/资料/余额/退出。
+15. **账号 OAuth 回调**：宿主 `webServer` 绑定在 `127.0.0.1`。客户端使用 §6.12 的账号 RPC 管理登录尝试。
 
 16. **G27 Cordis define 实例控制为 base 阻塞缺口**：`cordis_define` 动态实例控制属于 `packages/extensions/ui-cordis`/web-app 层，base 不挂载对应 Host runner；协议不定义 `cordis-control/*`。
 
